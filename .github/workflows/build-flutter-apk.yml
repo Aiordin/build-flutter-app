@@ -1,0 +1,194 @@
+name: Build Flutter APK
+
+# Manual only: no schedule, no release polling, no push trigger.
+# Nothing in this repository runs until someone dispatches the workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "Repository to build, as owner/repo. Leave empty to build this repository."
+        required: false
+        type: string
+      ref:
+        description: "Branch, tag or commit SHA to build. Leave empty for the repository's default branch."
+        required: false
+        type: string
+      project-path:
+        description: "Flutter project directory inside the repository (e.g. app). Leave empty for the repository root."
+        required: false
+        type: string
+      flutter-channel:
+        description: "Flutter release channel."
+        required: false
+        type: choice
+        options:
+          - stable
+          - beta
+        default: stable
+      flutter-version:
+        description: "Flutter SDK version (e.g. 3.35.2). Leave empty for the latest release on the chosen channel."
+        required: false
+        type: string
+      java-version:
+        description: "JDK version used for the Android build."
+        required: false
+        default: "17"
+        type: string
+      build-args:
+        description: "Extra arguments appended to `flutter build apk --release`."
+        required: false
+        default: "--split-per-abi"
+        type: string
+      sign:
+        description: "Sign the release build with the keystore secrets. Off by default; enable it together with the signing secrets."
+        required: false
+        type: boolean
+        default: false
+      gradle-properties:
+        description: "Extra Gradle properties (KEY=VALUE, one per line) appended to android/gradle.properties."
+        required: false
+        type: string
+      release-tag:
+        description: "Create or update a GitHub release with this tag. Leave empty to only upload workflow artifacts."
+        required: false
+        type: string
+      free-disk-space:
+        description: "Reclaim disk space on the runner before building (removes unused preinstalled SDKs). Disable only on a self-hosted runner where that space matters."
+        required: false
+        type: boolean
+        default: true
+      cache-flutter:
+        description: "Cache the Flutter SDK between runs. Large archives can exhaust disk space; disable if cache saves fail."
+        required: false
+        type: boolean
+        default: true
+      cache-pub:
+        description: "Cache the Dart/Flutter pub packages between runs."
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build APK
+    # Pinned instead of ubuntu-latest so an OS rollover cannot silently change
+    # the Android toolchain underneath a build.
+    runs-on: ubuntu-24.04
+    env:
+      PROJECT_DIR: ${{ inputs.project-path == '' && 'src/app' || format('src/app/{0}', inputs.project-path) }}
+      SOURCE_REPO: ${{ inputs.repository || github.repository }}
+
+    steps:
+      # GitHub-hosted runners ship with ~14 GB free; a Flutter Android build plus
+      # the Flutter/Gradle/pub caches can exceed that and fail with
+      # "No space left on device" while saving the post-job caches. Remove
+      # toolchains this workflow never uses before anything is downloaded.
+      - name: Free disk space
+        if: inputs.free-disk-space
+        run: |
+          set -euo pipefail
+          echo "Disk before:"
+          df -h "$HOME" | sed 's/^/  /'
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android/sdk/ndk \
+            /usr/local/lib/android/sdk/system-images \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          echo "Disk after:"
+          df -h "$HOME" | sed 's/^/  /'
+
+      - name: Checkout workflow repository
+        uses: actions/checkout@v7
+
+      # A separate checkout keeps the workflow repository intact and lets the
+      # same workflow build any other repository. For private sources, add a
+      # SOURCE_TOKEN secret with read access to that repository.
+      - name: Checkout build target
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          # Empty ref means the target repository's default branch; when
+          # building this repository, the dispatched commit is used instead.
+          ref: ${{ inputs.ref || (inputs.repository == '' && github.sha) || '' }}
+          token: ${{ secrets.SOURCE_TOKEN || secrets.GITHUB_TOKEN }}
+          path: src/app
+
+      - name: Resolve source revision
+        id: source
+        run: |
+          echo "sha=$(git -C "$PROJECT_DIR" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git -C "$PROJECT_DIR" rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Android signing
+        if: inputs.sign
+        uses: ./.github/actions/android-release-signing
+        with:
+          project-dir: ${{ env.PROJECT_DIR }}
+          keystore-base64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          store-password: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          key-password: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          key-alias: ${{ secrets.ANDROID_KEY_ALIAS }}
+
+      - name: Apply extra Gradle properties
+        if: inputs.gradle-properties != ''
+        env:
+          GRADLE_PROPERTIES: ${{ inputs.gradle-properties }}
+        run: printf '%s\n' "$GRADLE_PROPERTIES" >> "$PROJECT_DIR/android/gradle.properties"
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          cache: gradle
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ inputs.flutter-channel }}
+          flutter-version: ${{ inputs.flutter-version }}
+          cache: ${{ inputs.cache-flutter }}
+          pub-cache: ${{ inputs.cache-pub }}
+
+      - name: Flutter pub get
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter pub get
+
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          BUILD_ARGS: ${{ inputs.build-args }}
+        run: |
+          read -r -a args <<< "$BUILD_ARGS"
+          flutter build apk --release "${args[@]}"
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v7
+        with:
+          name: flutter-apk-${{ github.run_number }}-${{ steps.source.outputs.short_sha }}
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: inputs.release-tag != ''
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.release-tag }}
+          name: ${{ inputs.release-tag }}
+          body: |
+            Built from [${{ env.SOURCE_REPO }}@${{ steps.source.outputs.short_sha }}](https://github.com/${{ env.SOURCE_REPO }}/commit/${{ steps.source.outputs.sha }}).
+
+            - Flutter: ${{ inputs.flutter-version || inputs.flutter-channel }} (${{ inputs.flutter-channel }})
+            - Java: ${{ inputs.java-version }} (Temurin)
+            - Runner: ubuntu-24.04
+            - Signed: ${{ inputs.sign && 'yes (release keystore)' || 'no (debug key)' }}
+
+            > Built automatically by this workflow. Only distribute where you have the right to do so.
+          files: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/*.apk
+          fail_on_unmatched_files: true

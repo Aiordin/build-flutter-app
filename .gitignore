@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Cloned source (downloaded at build time)
+src/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo

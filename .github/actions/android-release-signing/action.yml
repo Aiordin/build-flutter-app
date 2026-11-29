@@ -1,0 +1,38 @@
+name: Configure Android release signing
+
+description: >-
+  Restore a release keystore and wire it into a Flutter Android project so
+  `flutter build` produces APKs signed with a stable key.
+
+inputs:
+  project-dir:
+    description: Flutter project root, relative to GITHUB_WORKSPACE.
+    required: false
+    default: src/app
+  keystore-base64:
+    description: Base64-encoded release keystore (PKCS#12 or JKS).
+    required: true
+  store-password:
+    description: Keystore password.
+    required: true
+  key-password:
+    description: Password of the signing key.
+    required: true
+  key-alias:
+    description: Alias of the signing key inside the keystore.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Configure signing
+      shell: bash
+      env:
+        PROJECT_DIR: ${{ inputs.project-dir }}
+        KEYSTORE_BASE64: ${{ inputs.keystore-base64 }}
+        STORE_PASSWORD: ${{ inputs.store-password }}
+        KEY_PASSWORD: ${{ inputs.key-password }}
+        KEY_ALIAS: ${{ inputs.key-alias }}
+      run: |
+        set -euo pipefail
+        python3 "$GITHUB_ACTION_PATH/configure_signing.py"
